@@ -6,9 +6,11 @@ What it does to every recording:
   2. Converts to mono, 44.1 kHz
   3. Trims silence at the start and end  -> sound onset = start of file,
      so RT (measured from sound.play()) is not inflated by leading silence
-  4. Adds 5 ms fade-in / fade-out (prevents clicks)
-  5. RMS-normalizes all files to the SAME loudness (as required in the design doc)
-  6. Writes it with the exact name the experiment expects, into consts.STIM_DIR
+  4. If longer than --max-ms (default 600 ms), speeds it up to that length WITHOUT
+     changing pitch (ffmpeg rubberband / atempo)
+  5. Adds 5 ms fade-in / fade-out (prevents clicks)
+  6. RMS-normalizes all files to the SAME loudness (as required in the design doc)
+  7. Writes it with the exact name the experiment expects, into consts.STIM_DIR
 
 Then it generates white_noise.wav whose level gives the requested SNR
 (taking TARGET_VOLUME / WHITE_NOISE_VOLUME from consts.py into account).
@@ -119,13 +121,53 @@ def trim_silence(x: np.ndarray, threshold_db: float) -> tuple[np.ndarray, float,
         return x, 0.0, 0.0
     n_frames = 1 + (len(x) - frame) // hop
     env = np.array([rms(x[i * hop: i * hop + frame]) for i in range(n_frames)])
-    thr = env.max() * db_to_lin(threshold_db)
-    active = np.where(env >= thr)[0]
-    if active.size == 0:
+    # Threshold: `threshold_db` below the loudest frame, but at least 6 dB above the
+    # background noise (estimated from the first 50 ms and the quietest frames), so
+    # hiss / breath before the word is not mistaken for sound onset. Capped at 15 dB
+    # below the peak so a soft onset of the word itself is never cut.
+    nonzero = np.where(env > env.max() * 1e-4)[0]          # skip digital silence (exact zeros)
+    first = nonzero[0] if nonzero.size else 0
+    lead = env[first: first + max(1, int(0.050 * SR) // hop)]
+    noise_floor = max(np.percentile(env[env > env.max() * 1e-4], 10), np.median(lead))
+    thr = max(env.max() * db_to_lin(threshold_db), noise_floor * db_to_lin(6))
+    thr = min(thr, env.max() * db_to_lin(-15))
+    above = env >= thr
+    if not above.any():
         return x, 0.0, 0.0
+
+    # Onset/offset = first/last run of >= 30 ms above threshold, so a short click,
+    # breath or tap before/after the word is ignored. From there, walk outward while
+    # the energy stays within 6 dB of the threshold (max 60 ms) to keep soft
+    # consonant onsets/offsets attached to the word (e.g. the /k/ burst or "ח").
+    min_run = int(0.030 * SR) // hop
+    runs, i = [], 0
+    while i < len(above):
+        if above[i]:
+            j = i
+            while j < len(above) and above[j]:
+                j += 1
+            if j - i >= min_run:
+                runs.append((i, j - 1))
+            i = j
+        else:
+            i += 1
+    if not runs:                                  # nothing sustained: fall back to any frame
+        idx = np.where(above)[0]
+        runs = [(idx[0], idx[-1])]
+    first, last = runs[0][0], runs[-1][1]
+    soft, max_ext = thr * db_to_lin(-6), int(0.060 * SR) // hop
+    k = 0
+    while first > 0 and k < max_ext and env[first - 1] >= soft:
+        first -= 1
+        k += 1
+    k = 0
+    while last < len(env) - 1 and k < max_ext and env[last + 1] >= soft:
+        last += 1
+        k += 1
+
     pad = int(PAD_SEC * SR)
-    start = max(0, active[0] * hop - pad)
-    end = min(len(x), active[-1] * hop + frame + pad)
+    start = max(0, first * hop - pad)
+    end = min(len(x), last * hop + frame + pad)
     return x[start:end], 1000 * start / SR, 1000 * (len(x) - end) / SR
 
 
@@ -137,6 +179,36 @@ def apply_fades(x: np.ndarray) -> np.ndarray:
         x[:n] *= ramp
         x[-n:] *= ramp[::-1]
     return x
+
+
+def shorten(x: np.ndarray, max_ms: float) -> tuple[np.ndarray, str]:
+    """
+    If x is longer than max_ms, time-compresses it to max_ms WITHOUT changing pitch.
+    Uses ffmpeg's rubberband filter (best quality, preserves formants) if available,
+    otherwise ffmpeg's atempo. Returns (signal, method used or "").
+    """
+    dur_ms = 1000 * len(x) / SR
+    if max_ms <= 0 or dur_ms <= max_ms:
+        return x, ""
+    if shutil.which("ffmpeg") is None:
+        print(f"  ! can't shorten ({dur_ms:.0f} ms): ffmpeg not installed")
+        return x, ""
+    tempo = dur_ms / max_ms
+    filters = [
+        ("rubberband", f"rubberband=tempo={tempo:.4f}:pitch=1:formant=preserved:window=short"),
+        ("atempo", ",".join(["atempo=2.0"] * int(np.log2(tempo)) + [f"atempo={tempo / 2 ** int(np.log2(tempo)):.4f}"])),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        src, dst = Path(tmp) / "in.wav", Path(tmp) / "out.wav"
+        sf.write(str(src), x, SR, subtype="FLOAT")
+        for name, af in filters:
+            r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-af", af, str(dst)],
+                               capture_output=True)
+            if r.returncode == 0 and dst.exists():
+                y, _ = sf.read(str(dst), dtype="float32")
+                return y, f"{name} x{tempo:.2f}"
+    print("  ! shortening failed")
+    return x, ""
 
 
 def expected_targets() -> list[tuple[str, str, str, int, Path]]:
@@ -177,7 +249,7 @@ def check_only() -> None:
         print("NOTE: USE_SYNTHETIC_FALLBACK = True, so missing files will silently become beep tones!")
 
 
-def process_targets(raw_dir: Path, target_dbfs: float, trim_db: float) -> tuple[list[dict], float]:
+def process_targets(raw_dir: Path, target_dbfs: float, trim_db: float, max_ms: float) -> tuple[list[dict], float]:
     rows, signals = [], []
     missing = []
 
@@ -189,6 +261,8 @@ def process_targets(raw_dir: Path, target_dbfs: float, trim_db: float) -> tuple[
         x, sr_in = load_audio(raw)
         x = resample(x, sr_in, SR)
         x, cut_start, cut_end = trim_silence(x, trim_db)
+        dur_before = 1000 * len(x) / SR
+        x, shortened = shorten(x, max_ms)
         x = apply_fades(x)
         signals.append((final_path, x))
         rows.append({
@@ -197,6 +271,8 @@ def process_targets(raw_dir: Path, target_dbfs: float, trim_db: float) -> tuple[
             "orig_sr": sr_in,
             "trimmed_start_ms": round(cut_start, 1),
             "trimmed_end_ms": round(cut_end, 1),
+            "duration_before_shortening_ms": round(dur_before, 1),
+            "shortened": shortened,
             "duration_ms": round(1000 * len(x) / SR, 1),
             "orig_rms_dbfs": round(lin_to_db(rms(x)), 1),
         })
@@ -266,6 +342,8 @@ def main() -> None:
                     help="common RMS loudness of all stimuli files (default -20 dBFS)")
     ap.add_argument("--trim-db", type=float, default=-35.0,
                     help="silence threshold relative to loudest part (default -35 dB)")
+    ap.add_argument("--max-ms", type=float, default=600.0,
+                    help="stimuli longer than this are time-compressed to it, pitch unchanged (0 = off; default 600)")
     ap.add_argument("--noise-sec", type=float, default=10.0, help="length of white_noise.wav (loops)")
     ap.add_argument("--check", action="store_true", help="only list which final files exist")
     args = ap.parse_args()
@@ -278,7 +356,7 @@ def main() -> None:
     print(f"Raw recordings : {raw_dir}")
     print(f"Output folder  : {consts.STIM_DIR}")
 
-    rows, target_rms = process_targets(raw_dir, args.target_dbfs, args.trim_db)
+    rows, target_rms = process_targets(raw_dir, args.target_dbfs, args.trim_db, args.max_ms)
     noise_dbfs = make_white_noise(target_rms, args.snr, args.noise_sec)
 
     report = consts.STIM_DIR / "stimuli_report.csv"
